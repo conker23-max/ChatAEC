@@ -17,6 +17,7 @@ load_dotenv()
 
 # --- CONFIGURATION ---
 EMBEDDING_MODEL = "gemini-embedding-001"
+MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
 TABLE_SUPABASE = "votes"
 FICHIER_SCRUTINS = "./data/civix_scrutins_legislature_17.csv"
 FICHIER_VOTES = "./data/civix_votes_legislature_17.csv"
@@ -142,10 +143,11 @@ def charger_index_amendements() -> dict:
     print(f"📑 {total_seance} amendements de séance publique chargés depuis '{FICHIER_AMENDEMENTS}'.")
     return index_amdt
 
+
 def trouver_url_xml_amendement(titre_scrutin: str, index_amdt: dict) -> dict | None:
     """
-    Croise le titre d'un scrutin CIVIX avec l'index des amendements en vérifiant
-    la cohérence du texte/dossier pour éviter les faux positifs sur des numéros identiques.
+    Croise le titre d'un scrutin CIVIX avec l'index des amendements en exigeant
+    une double preuve (auteur OU >= 2 mots-clés distinctifs du dossier).
     """
     m_num = re.search(r"amendement\s+n[°o]\s*(\d+)", titre_scrutin, flags=re.IGNORECASE)
     if not m_num:
@@ -159,13 +161,15 @@ def trouver_url_xml_amendement(titre_scrutin: str, index_amdt: dict) -> dict | N
     titre_norm = normaliser(titre_scrutin)
     annees_scrutin = set(re.findall(r"\b202[4-7]\b", titre_norm))
 
-    # Mots vides à ignorer pour tester la correspondance du texte/dossier
     stopwords = {
         "projet", "proposition", "loi", "financement", "finances", "securite",
         "sociale", "pour", "les", "des", "une", "dans", "sur", "avec", "aux",
         "relative", "visant", "tendant", "portant", "premiere", "deuxieme",
         "nouvelle", "lecture", "commission", "mixte", "paritaire", "article",
-        "amendement", "sous-amendement", "examen", "prioritaire"
+        "amendement", "sous-amendement", "examen", "prioritaire", "texte",
+        "outre-mer", "outre", "france", "francais", "francaise", "territoire",
+        "territoires", "national", "nationale", "public", "publique", "etat",
+        "mesures", "urgence", "droit", "droits", "creation", "renforcer"
     }
 
     meilleur_candidat = None
@@ -175,7 +179,6 @@ def trouver_url_xml_amendement(titre_scrutin: str, index_amdt: dict) -> dict | N
         texte_c = normaliser(f"{c.get('titre_court', '')} {c.get('titre_complet', '')}")
         annees_c = set(re.findall(r"\b202[4-7]\b", texte_c))
 
-        # Si les deux mentionnent des années différentes (ex: 2025 vs 2027), on écarte
         if annees_scrutin and annees_c and not (annees_scrutin & annees_c):
             continue
 
@@ -183,23 +186,33 @@ def trouver_url_xml_amendement(titre_scrutin: str, index_amdt: dict) -> dict | N
             m for m in re.findall(r"[a-z0-9]{4,}", texte_c)
             if m not in stopwords and not m.isdigit()
         ]
-        # On ne garde que les mots présents dans le titre du scrutin
         mots_communs = set(m for m in mots_c if m in titre_norm)
-        score = len(mots_communs)
+        nb_mots = len(mots_communs)
 
-        # Bonus si l'auteur correspond
+        # Vérifie si le nom de famille de l'auteur apparaît dans le scrutin CIVIX
+        auteur_match = False
         auteur_raw = c.get("auteur", "")
         if auteur_raw:
-            morceaux_auteur = [normaliser(p) for p in re.split(r"[\s,]+", auteur_raw) if len(p) > 3]
-            if any(p in titre_norm for p in morceaux_auteur):
-                score += 2
+            morceaux_auteur = [
+                normaliser(p) for p in re.split(r"[\s,'-]+", auteur_raw)
+                if len(p) > 3 and normaliser(p) not in {"mme", "monsieur", "madame"}
+            ]
+            auteur_match = any(p in titre_norm for p in morceaux_auteur)
 
+        # Validation stricte :
+        # - soit l'auteur correspond ET au moins 1 mot distinctif du dossier correspond
+        # - soit au moins 2 mots distinctifs du dossier correspondent (et numéro > 20)
+        valide = (auteur_match and nb_mots >= 1) or (nb_mots >= 2 and int(num) > 20)
+        if not valide:
+            continue
+
+        score = nb_mots + (3 if auteur_match else 0)
         if score > meilleur_score:
             meilleur_score = score
             meilleur_candidat = c
 
-    # Seuil minimal : il faut au moins 1 mot-clé significatif en commun (ou l'auteur)
-    return meilleur_candidat if meilleur_score >= 1 else None
+    return meilleur_candidat
+
 
 def recuperer_contenu_xml(url_xml: str, cache: dict, session: requests.Session) -> str:
     """Télécharge et extrait l'exposé sommaire (+ dispositif) depuis l'URL XML de l'Assemblée."""
@@ -237,6 +250,7 @@ def recuperer_contenu_xml(url_xml: str, cache: dict, session: requests.Session) 
             else:
                 dernier_espace = coupe.rfind(" ")
                 texte_final = (coupe[:dernier_espace] if dernier_espace > 0 else coupe) + "…"
+
         cache[url_xml] = texte_final
         time.sleep(0.15)  # Courtoisie envers le serveur de l'Assemblée nationale
         return texte_final
@@ -248,8 +262,8 @@ def recuperer_contenu_xml(url_xml: str, cache: dict, session: requests.Session) 
 def preparer_scrutins_enrichis() -> dict:
     """
     Sélectionne :
-    1. Les scrutins auto-porteurs (ensemble d'un texte, motion de censure, résolution).
-    2. Les amendements dont on a pu récupérer l'exposé sommaire ET qui touchent un thème clé.
+    1. Les scrutins auto-porteurs (ensemble d'un texte, motion de censure, résolution, suppression d'article).
+    2. Les amendements dont la jointure est doublement vérifiée ET qui touchent un thème clé.
     """
     index_amdt = charger_index_amendements()
     cache_xml = charger_cache_xml()
@@ -275,14 +289,31 @@ def preparer_scrutins_enrichis() -> dict:
             except json.JSONDecodeError:
                 resultat_global = ""
 
-            # CAS A : Amendement -> on ne le garde QUE s'il a un exposé sommaire thématique
+            # CAS A : Amendement
             if titre_low.startswith(("l'amendement", "le sous-amendement")):
+                # Si le titre indique déjà une suppression d'article, il est auto-porteur sans XML
+                if "de suppression de l'article" in titre_low:
+                    scrutins_retenus[uid] = {
+                        "date": date_s,
+                        "titre": titre,
+                        "resultat_global": resultat_global,
+                        "contexte_enrichi": "",
+                    }
+                    stats["textes_majeurs"] += 1
+                    continue
+
                 match_amdt = trouver_url_xml_amendement(titre, index_amdt)
                 if not match_amdt:
                     stats["amendements_ignores"] += 1
                     continue
 
+                nb_telecharges = len(cache_xml)
                 contenu_amdt = recuperer_contenu_xml(match_amdt["url_xml"], cache_xml, session)
+
+                if len(cache_xml) > nb_telecharges and len(cache_xml) % 25 == 0:
+                    print(f"   📥 {len(cache_xml)} XML téléchargés (dernier : {match_amdt['titre_court'][:40]}...)")
+                    sauvegarder_cache_xml(cache_xml)
+
                 if not contenu_amdt:
                     stats["amendements_ignores"] += 1
                     continue
@@ -317,8 +348,8 @@ def preparer_scrutins_enrichis() -> dict:
     sauvegarder_cache_xml(cache_xml)
     print(
         f"🎯 Scrutins retenus : {len(scrutins_retenus)} au total "
-        f"({stats['textes_majeurs']} textes majeurs/motions + {stats['amendements_enrichis']} amendements enrichis ; "
-        f"{stats['amendements_ignores']} amendements sans contexte ou hors-thème écartés)."
+        f"({stats['textes_majeurs']} textes majeurs/suppressions + {stats['amendements_enrichis']} amendements enrichis ; "
+        f"{stats['amendements_ignores']} amendements sans contexte sûr ou hors-thème écartés)."
     )
     return scrutins_retenus
 

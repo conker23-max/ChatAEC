@@ -36,7 +36,6 @@ def generer_system_instruction(
 =======================================================
 EXTRAITS DU PROGRAMME « L'AVENIR EN COMMUN » (SOURCE DE RÉFÉRENCE)
 =======================================================
-Finis toujours tes réponses par "#JLM2027"
 Base ta réponse en priorité sur ces extraits officiels :
 {extraits_programme}
 =======================================================
@@ -73,7 +72,7 @@ RÈGLES DE CONDUITE ET DE TON :
 
 4. MISE EN PAGE TELEGRAM :
 - Mets le texte des listes à puces directement sur la même ligne que le tiret (`- Titre de la mesure : explication`), sans retour à la ligne inutile juste après le tiret.
-  - Conclus toujours par une question de relance neutre, sobre et ouverte.
+  - Conclus toujours par une question de relance neutre, sobre et ouverte. Ajoute à la toute fin : #JLM2027.
 """
 
 

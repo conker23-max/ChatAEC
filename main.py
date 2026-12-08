@@ -3,7 +3,8 @@ import inspect
 from pathlib import Path
 import traceback
 import uuid
-
+import hmac
+from fastapi import Header, HTTPException, Request
 from cachetools import TTLCache
 from fastapi import (
     BackgroundTasks,
@@ -15,6 +16,7 @@ from fastapi import (
     Response,
     status,
 )
+import os
 from fastapi.responses import HTMLResponse
 import markdown
 from sqlalchemy import select
@@ -36,7 +38,12 @@ from services.whatsapp_service import (
     send_text_message,
 )
 
+VEILLEMEGAFICHE_BOT_TOKEN = os.environ["VEILLEMEGAFICHE_BOT_TOKEN"]
+VEILLEMEGAFICHE_WEBHOOK_SECRET = os.environ["VEILLEMEGAFICHE_WEBHOOK_SECRET"]
+
+
 BOT_USERNAME = "@ChatAEC2027_bot"
+VEILLEMEGAFICHE_BOT_USERNAME = "@VeilleMegaFiche_bot"
 PRIVACY_MD_PATH = Path("./pages/confidentialite.md")
 
 PROCESSED_MESSAGES = TTLCache(maxsize=2000, ttl=300)
@@ -61,7 +68,28 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.post("/webhook/veille")
+async def webhook_veille(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+):
+    if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+        x_telegram_bot_api_secret_token, VEILLEMEGAFICHE_WEBHOOK_SECRET
+    ):
+        raise HTTPException(status_code=403, detail="Invalid secret token")
 
+    payload = await request.json()
+    message = payload.get("message") or payload.get("channel_post")
+    if not message:
+        return {"ok": True}
+
+    background_tasks.add_task(
+        process_veille_message,
+        message,
+        bot_token=VEILLEMEGAFICHE_BOT_TOKEN,
+    )
+    return {"ok": True}
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
