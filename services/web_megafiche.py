@@ -10,6 +10,11 @@ SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
 
 
+def _safe_http_url(raw: str | None) -> str:
+    val = (raw or "").strip()
+    return val if val.startswith(("http://", "https://")) else ""
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
@@ -28,17 +33,33 @@ async def index():
         resume = html.escape(it.get("resume") or "")
         src = html.escape(it.get("source_type") or "")
         date_str = html.escape((it.get("created_at") or "")[:10])
-        url = it.get("url")
+
+        safe_url = _safe_http_url(it.get("url"))
         link_html = (
-            f'<a href="{html.escape(url)}" target="_blank" rel="noopener">Ouvrir la source ↗</a>'
-            if url
+            f'<p style="margin-top:0.5rem;">'
+            f'<a href="{html.escape(safe_url)}" target="_blank" rel="noopener noreferrer">'
+            f"Voir le post / la source d'origine ↗</a></p>"
+            if safe_url
             else ""
         )
+
+        safe_img = _safe_http_url(it.get("image_url"))
+        img_html = (
+            f'<div style="margin:0.5rem 0 0.75rem;">'
+            f'<img src="{html.escape(safe_img)}" alt="{titre}" '
+            f'style="max-width:100%;max-height:380px;object-fit:contain;border-radius:8px;display:block;" '
+            f'loading="lazy">'
+            f"</div>"
+            if safe_img
+            else ""
+        )
+
         cards.append(f"""
         <article class="card">
           <div class="meta"><span>{src}</span> · <span>{date_str}</span></div>
           <h2>{titre}</h2>
           <p>{resume}</p>
+          {img_html}
           {link_html}
         </article>
         """)
@@ -56,6 +77,7 @@ async def index():
     h2 {{ margin: 0.35rem 0 0.5rem; font-size: 1.1rem; }}
     p {{ margin: 0 0 0.6rem; line-height: 1.45; color: #334155; }}
     a {{ font-size: 0.9rem; color: #2563eb; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
   </style>
 </head>
 <body>

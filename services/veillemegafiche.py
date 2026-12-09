@@ -14,6 +14,8 @@ from pypdf import PdfReader
 from google import genai
 from google.genai import types
 import tempfile
+import uuid
+
 
 
 DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
@@ -25,7 +27,30 @@ MODEL_NAME = "gemini-3.5-flash-lite"
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 INSTAGRAM_COOKIES_TXT = os.getenv("INSTAGRAM_COOKIES_TXT", "")
+SUPABASE_IMAGE_BUCKET = os.getenv("SUPABASE_IMAGE_BUCKET", "veille-images")
 
+async def upload_veille_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> str | None:
+    if not SUPABASE_URL or not SUPABASE_KEY or not image_bytes:
+        return None
+
+    ext = "png" if "png" in mime_type else "webp" if "webp" in mime_type else "jpg"
+    object_path = f"{uuid.uuid4().hex}.{ext}"
+    upload_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_IMAGE_BUCKET}/{object_path}"
+
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": mime_type,
+        "x-upsert": "true",
+    }
+
+    async with httpx.AsyncClient(timeout=20.0) as http_client:
+        resp = await http_client.post(upload_url, headers=headers, content=image_bytes)
+        if resp.status_code not in (200, 201):
+            print(f"⚠️ Échec upload image Supabase ({resp.status_code}): {resp.text}", flush=True)
+            return None
+
+    return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_IMAGE_BUCKET}/{object_path}"
 
 def _get_cookiefile_path() -> str | None:
     raw = INSTAGRAM_COOKIES_TXT or ""
@@ -128,7 +153,6 @@ async def fetch_article_text(url: str) -> tuple[str, str]:
         pass
     return "", "lien_seul"
 
-
 async def summarize_with_gemini(
     source_type: str,
     url: str | None,
@@ -141,12 +165,17 @@ async def summarize_with_gemini(
 
     prompt = f"""Tu es un assistant de veille documentaire.
 Analyse la ressource partagée (type : {source_type}) et retourne UNIQUEMENT un objet JSON valide avec exactement deux clés :
-- "titre" : un titre court, clair et informatif (maximum 8 mots)
-- "resume" : une synthèse factuelle en 2 lignes maximum (35 à 45 mots). Ignore les hashtags, formules promotionnelles ou appels à l'abonnement.
+- "titre" : un titre court, clair et informatif (maximum 10 mots)
+- "resume" : une synthèse factuelle et détaillée (environ 55 à 95 mots, 3 à 5 phrases courtes ou points denses).
+Règles strictes :
+- Garde impérativement tous les chiffres clés, statistiques, pourcentages, montants, dates et données chiffrées présents dans le texte ou l'image.
+- Évite de trop compacter : privilégie la précision chiffrée et les faits concrets plutôt qu'une reformulation vague.
+- Ignore les hashtags, formules promotionnelles ou appels à l'abonnement.
+- N'invente aucun chiffre ni information absente du contenu fourni.
 
 URL : {url or "aucune"}
 Contenu / contexte disponible :
-{content[:15000] if content else "Aucun texte extrait, base-toi uniquement sur l'URL et l'éventuelle image."}
+{content[:25000] if content else "Aucun texte extrait, base-toi uniquement sur l'URL et l'éventuelle image."}
 """
 
     contents: list = [prompt]
@@ -162,7 +191,6 @@ Contenu / contexte disponible :
     )
 
     return json.loads(response.text or "{}")
-
 async def url_exists(url: str) -> bool:
     headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -291,6 +319,20 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
 
         from_user = message.get("from") or {}
         auteur = from_user.get("username") or from_user.get("first_name")
+        image_url = None
+        if image_bytes:
+            image_url = await upload_veille_image(image_bytes, mime_type="image/jpeg")
+
+        await save_item({
+            "url": url,
+            "source_type": source_type,
+            "statut_extraction": statut,
+            "titre": titre,
+            "resume": resume,
+            "image_url": image_url,
+            "auteur_tg": auteur,
+            "message_brut": raw_text[:2000],
+        })
 
         await save_item({
             "url": url,
