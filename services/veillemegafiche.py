@@ -330,6 +330,8 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
                 article_text, article_img, statut = await fetch_article_text(url)
                 if article_text:
                     extracted_text = f"{raw_text}\n\nContenu article :\n{article_text}".strip()
+                elif raw_text.strip() != url:
+                    statut = "partiel"
                 if not image_bytes and article_img:
                     image_bytes = article_img
 
@@ -339,6 +341,7 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
 
         from_user = message.get("from") or {}
         auteur = from_user.get("username") or from_user.get("first_name")
+
         image_url = None
         if image_bytes:
             image_url = await upload_veille_image(image_bytes, mime_type="image/jpeg")
@@ -350,16 +353,6 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
             "titre": titre,
             "resume": resume,
             "image_url": image_url,
-            "auteur_tg": auteur,
-            "message_brut": raw_text[:2000],
-        })
-
-        await save_item({
-            "url": url,
-            "source_type": source_type,
-            "statut_extraction": statut,
-            "titre": titre,
-            "resume": resume,
             "auteur_tg": auteur,
             "message_brut": raw_text[:2000],
         })
