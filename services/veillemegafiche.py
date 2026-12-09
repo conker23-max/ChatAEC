@@ -6,7 +6,7 @@ import json
 import os
 import re
 from urllib.parse import urlparse
-
+import traceback
 import httpx
 import trafilatura
 import yt_dlp
@@ -28,7 +28,7 @@ def extract_urls(text: str) -> list[str]:
     return re.findall(r"https?://[^\s<>()\"']+", text)
 
 
-def detect_source_type(url: str | None, has_doc: bool, has_video: bool) -> str:
+def detect_source_type(url: str | None, has_doc: bool, has_video: bool, has_text: bool) -> str:
     if has_doc:
         return "document"
     if has_video:
@@ -40,6 +40,8 @@ def detect_source_type(url: str | None, has_doc: bool, has_video: bool) -> str:
         if any(d in host for d in ("youtube.com", "youtu.be", "tiktok.com", "vimeo.com")):
             return "video"
         return "article"
+    if has_text:
+        return "texte"
     return "autre"
 
 
@@ -191,80 +193,85 @@ async def send_tg_reply(
 
 
 async def process_veille_message(message: dict, bot_token: str | None = None) -> None:
-    token = bot_token or DEFAULT_BOT_TOKEN
-    chat_id = message.get("chat", {}).get("id")
-    message_id = message.get("message_id")
-    if not chat_id:
-        return
+    try:
+        token = bot_token or DEFAULT_BOT_TOKEN
+        chat_id = message.get("chat", {}).get("id")
+        message_id = message.get("message_id")
+        if not chat_id:
+            return
 
-    raw_text = message.get("text") or message.get("caption") or ""
-    urls = extract_urls(raw_text)
-    url = urls[0] if urls else None
-    doc = message.get("document")
-    video = message.get("video")
-    photos = message.get("photo") or []
+        raw_text = message.get("text") or message.get("caption") or ""
+        urls = extract_urls(raw_text)
+        url = urls[0] if urls else None
+        doc = message.get("document")
+        video = message.get("video")
+        photos = message.get("photo") or []
 
-    has_doc = doc is not None
-    has_video = video is not None
-    has_photo = len(photos) > 0
+        has_doc = doc is not None
+        has_video = video is not None
+        has_photo = len(photos) > 0
+        has_text = bool(raw_text.strip())
 
-    if not url and not has_doc and not has_video and not has_photo:
-        return
+        if not url and not has_doc and not has_video and not has_photo and len(raw_text.strip()) < 25:
+            return
 
-    if url and await url_exists(url):
-        await send_tg_reply(token, chat_id, "Déjà enregistré dans la veille.", message_id)
-        return
+        if url and await url_exists(url):
+            await send_tg_reply(token, chat_id, "Déjà enregistré dans la veille.", message_id)
+            return
 
-    source_type = detect_source_type(url, has_doc, has_video)
-    extracted_text = raw_text
-    image_bytes = None
-    statut = "ok"
+        source_type = detect_source_type(url, has_doc, has_video, has_text)
+        extracted_text = raw_text
+        image_bytes = None
+        statut = "ok"
 
-    if has_photo and token:
-        image_bytes = await download_tg_file(token, photos[-1]["file_id"])
+        if has_photo and token:
+            image_bytes = await download_tg_file(token, photos[-1]["file_id"])
 
-    if has_doc and token:
-        fname = (doc.get("file_name") or "").lower()
-        file_bytes = await download_tg_file(token, doc["file_id"])
-        if fname.endswith(".pdf"):
-            reader = PdfReader(io.BytesIO(file_bytes))
-            pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages[:15])
-            extracted_text = f"{raw_text}\n\n{pdf_text}".strip()
-        elif fname.endswith((".txt", ".md", ".csv")):
-            extracted_text = f"{raw_text}\n\n{file_bytes.decode('utf-8', errors='ignore')}".strip()
+        if has_doc and token:
+            fname = (doc.get("file_name") or "").lower()
+            file_bytes = await download_tg_file(token, doc["file_id"])
+            if fname.endswith(".pdf"):
+                reader = PdfReader(io.BytesIO(file_bytes))
+                pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages[:15])
+                extracted_text = f"{raw_text}\n\n{pdf_text}".strip()
+            elif fname.endswith((".txt", ".md", ".csv")):
+                extracted_text = f"{raw_text}\n\n{file_bytes.decode('utf-8', errors='ignore')}".strip()
 
-    if url:
-        if source_type == "instagram":
-            insta_caption, insta_thumb, statut = await fetch_instagram_data(url)
-            if insta_caption:
-                extracted_text = f"{raw_text}\n\nLégende Instagram :\n{insta_caption}".strip()
-            elif raw_text.strip() != url:
-                statut = "partiel"
-            if not image_bytes and insta_thumb:
-                image_bytes = insta_thumb
-        elif source_type == "article":
-            article_text, statut = await fetch_article_text(url)
-            if article_text:
-                extracted_text = f"{raw_text}\n\nContenu article :\n{article_text}".strip()
+        if url:
+            if source_type == "instagram":
+                insta_caption, insta_thumb, statut = await fetch_instagram_data(url)
+                if insta_caption:
+                    extracted_text = f"{raw_text}\n\nLégende Instagram :\n{insta_caption}".strip()
+                elif raw_text.strip() != url:
+                    statut = "partiel"
+                if not image_bytes and insta_thumb:
+                    image_bytes = insta_thumb
+            elif source_type == "article":
+                article_text, statut = await fetch_article_text(url)
+                if article_text:
+                    extracted_text = f"{raw_text}\n\nContenu article :\n{article_text}".strip()
 
-    summary = await summarize_with_gemini(source_type, url, extracted_text, image_bytes)
-    titre = summary.get("titre", "Sans titre")
-    resume = summary.get("resume", "")
+        summary = await summarize_with_gemini(source_type, url, extracted_text, image_bytes)
+        titre = summary.get("titre", "Sans titre")
+        resume = summary.get("resume", "")
 
-    from_user = message.get("from") or {}
-    auteur = from_user.get("username") or from_user.get("first_name")
+        from_user = message.get("from") or {}
+        auteur = from_user.get("username") or from_user.get("first_name")
 
-    await save_item({
-        "url": url,
-        "source_type": source_type,
-        "statut_extraction": statut,
-        "titre": titre,
-        "resume": resume,
-        "auteur_tg": auteur,
-        "message_brut": raw_text[:2000],
-    })
+        await save_item({
+            "url": url,
+            "source_type": source_type,
+            "statut_extraction": statut,
+            "titre": titre,
+            "resume": resume,
+            "auteur_tg": auteur,
+            "message_brut": raw_text[:2000],
+        })
 
-    badge = " <i>(statut partiel : lien seul)</i>" if statut == "lien_seul" else ""
-    reply_html = f"<b>{html.escape(titre)}</b>{badge}\n{html.escape(resume)}"
-    if token:
-        await send_tg_reply(token, chat_id, reply_html, message_id)
+        badge = " <i>(statut partiel : lien seul)</i>" if statut == "lien_seul" else ""
+        reply_html = f"<b>{html.escape(titre)}</b>{badge}\n{html.escape(resume)}"
+        if token:
+            await send_tg_reply(token, chat_id, reply_html, message_id)
+    except Exception:
+        print("❌ Erreur dans process_veille_message :", flush=True)
+        traceback.print_exc()
