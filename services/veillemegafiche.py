@@ -138,7 +138,7 @@ async def fetch_instagram_data(url: str) -> tuple[str, bytes | None, str]:
                 pass
     return "", None, "lien_seul"
 
-async def fetch_article_text(url: str) -> tuple[str, str]:
+async def fetch_article_text(url: str) -> tuple[str, bytes | None, str]:
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as http_client:
             resp = await http_client.get(
@@ -146,12 +146,30 @@ async def fetch_article_text(url: str) -> tuple[str, str]:
                 headers={"User-Agent": "Mozilla/5.0 (compatible; VeilleBot/1.0)"},
             )
             resp.raise_for_status()
-            extracted = await asyncio.to_thread(trafilatura.extract, resp.text)
+            html_text = resp.text
+
+            extracted = await asyncio.to_thread(trafilatura.extract, html_text)
+            image_bytes = None
+
+            og_img = re.search(
+                r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                html_text,
+                re.IGNORECASE,
+            )
+            if og_img:
+                img_url = html.unescape(og_img.group(1)).strip()
+                if img_url.startswith(("http://", "https://")):
+                    img_resp = await http_client.get(img_url, timeout=15.0)
+                    if img_resp.status_code == 200 and img_resp.content:
+                        image_bytes = img_resp.content
+
             if extracted and len(extracted.strip()) > 100:
-                return extracted.strip(), "ok"
+                return extracted.strip(), image_bytes, "ok"
+            if image_bytes:
+                return "", image_bytes, "partiel"
     except Exception:
         pass
-    return "", "lien_seul"
+    return "", None, "lien_seul"
 
 async def summarize_with_gemini(
     source_type: str,
@@ -309,9 +327,11 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
                 if not image_bytes and insta_thumb:
                     image_bytes = insta_thumb
             elif source_type == "article":
-                article_text, statut = await fetch_article_text(url)
+                article_text, article_img, statut = await fetch_article_text(url)
                 if article_text:
                     extracted_text = f"{raw_text}\n\nContenu article :\n{article_text}".strip()
+                if not image_bytes and article_img:
+                    image_bytes = article_img
 
         summary = await summarize_with_gemini(source_type, url, extracted_text, image_bytes)
         titre = summary.get("titre", "Sans titre")
