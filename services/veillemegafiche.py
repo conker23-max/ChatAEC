@@ -217,6 +217,18 @@ async def fetch_article_text(url: str) -> tuple[str, bytes | None, str]:
     except Exception:
         pass
     return "", None, "lien_seul"
+def _parse_gemini_json(raw_text: str) -> dict:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return {}
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    return json.loads(cleaned)
+
 
 async def summarize_with_gemini(
     source_type: str,
@@ -255,7 +267,7 @@ Contenu / contexte disponible :
         ),
     )
 
-    return json.loads(response.text or "{}")
+    return _parse_gemini_json(response.text or "{}")
 async def url_exists(url: str) -> bool:
     headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
     async with httpx.AsyncClient(timeout=10.0) as client:
