@@ -11,12 +11,16 @@ import httpx
 import trafilatura
 import yt_dlp
 from pypdf import PdfReader
+from google import genai
+from google.genai import types
 
 DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 
+MODEL_NAME = "gemini-3.5-flash-lite"
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 def extract_urls(text: str) -> list[str]:
     if not text:
@@ -96,6 +100,9 @@ async def summarize_with_gemini(
     image_bytes: bytes | None = None,
     mime_type: str = "image/jpeg",
 ) -> dict:
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY manquante")
+
     prompt = f"""Tu es un assistant de veille documentaire.
 Analyse la ressource partagée (type : {source_type}) et retourne UNIQUEMENT un objet JSON valide avec exactement deux clés :
 - "titre" : un titre court, clair et informatif (maximum 8 mots)
@@ -105,30 +112,20 @@ URL : {url or "aucune"}
 Contenu / contexte disponible :
 {content[:15000] if content else "Aucun texte extrait, base-toi uniquement sur l'URL et l'éventuelle image."}
 """
-    parts: list[dict] = [{"text": prompt}]
+
+    contents: list = [prompt]
     if image_bytes:
-        parts.append({
-            "inline_data": {
-                "mime_type": mime_type,
-                "data": base64.b64encode(image_bytes).decode("utf-8"),
-            }
-        })
+        contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
 
-    endpoint = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    response = await client.aio.models.generate_content(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+        ),
     )
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        resp = await client.post(endpoint, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        raw = data["candidates"][0]["content"]["parts"][0]["text"]
-        return json.loads(raw)
 
+    return json.loads(response.text or "{}")
 
 async def url_exists(url: str) -> bool:
     headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
