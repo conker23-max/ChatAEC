@@ -25,6 +25,16 @@ JS_BLOCK_MARKERS = (
     "please enable js",
 )
 
+MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
 
 DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -230,6 +240,34 @@ def _parse_gemini_json(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
+async def upload_veille_file(file_bytes: bytes, filename: str | None = None) -> str | None:
+    if not SUPABASE_URL or not SUPABASE_KEY or not file_bytes:
+        return None
+
+    clean_name = os.path.basename(filename or "document.bin")
+    _, ext = os.path.splitext(clean_name.lower())
+    if not ext or len(ext) > 10:
+        ext = ".bin"
+
+    object_path = f"docs/{uuid.uuid4().hex}{ext}"
+    upload_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_IMAGE_BUCKET}/{object_path}"
+    content_type = MIME_BY_EXT.get(ext, "application/octet-stream")
+
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": content_type,
+        "x-upsert": "true",
+    }
+
+    async with httpx.AsyncClient(timeout=30.0) as http_client:
+        resp = await http_client.post(upload_url, headers=headers, content=file_bytes)
+        if resp.status_code not in (200, 201):
+            print(f"⚠️ Échec upload fichier Supabase ({resp.status_code}): {resp.text}", flush=True)
+            return None
+
+    return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_IMAGE_BUCKET}/{object_path}"
+
 async def summarize_with_gemini(
     source_type: str,
     url: str | None,
@@ -329,8 +367,6 @@ async def send_tg_reply(
             json=payload,
         )
         resp.raise_for_status()
-
-
 async def process_veille_message(message: dict, bot_token: str | None = None) -> None:
     try:
         token = bot_token or DEFAULT_BOT_TOKEN
@@ -361,14 +397,17 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
         source_type = detect_source_type(url, has_doc, has_video, has_text)
         extracted_text = raw_text
         image_bytes = None
+        doc_url = None
         statut = "ok"
 
         if has_photo and token:
             image_bytes = await download_tg_file(token, photos[-1]["file_id"])
 
         if has_doc and token:
-            fname = (doc.get("file_name") or "").lower()
+            fname = (doc.get("file_name") or "document").lower()
             file_bytes = await download_tg_file(token, doc["file_id"])
+            doc_url = await upload_veille_file(file_bytes, doc.get("file_name"))
+
             if fname.endswith(".pdf"):
                 reader = PdfReader(io.BytesIO(file_bytes))
                 pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages[:15])
@@ -405,8 +444,10 @@ async def process_veille_message(message: dict, bot_token: str | None = None) ->
         if image_bytes:
             image_url = await upload_veille_image(image_bytes, mime_type="image/jpeg")
 
+        final_url = url or doc_url
+
         await save_item({
-            "url": url,
+            "url": final_url,
             "source_type": source_type,
             "statut_extraction": statut,
             "titre": titre,
