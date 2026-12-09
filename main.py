@@ -70,6 +70,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.mount("/veille", veille_web_app)
+@app.post("/webhook/veille")
 async def webhook_veille(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -110,6 +111,7 @@ async def webhook_veille(
         print("❌ Erreur 500 dans /webhook/veille :", flush=True)
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Internal error")
+    
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
