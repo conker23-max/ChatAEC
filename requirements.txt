@@ -42,4 +42,5 @@ trafilatura==2.0.0
 yt-dlp==2025.1.26
 pypdf==5.1.0
 fastapi==0.115.6
+playwright
 uvicorn==0.34.0
