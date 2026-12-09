@@ -1,0 +1,273 @@
+import asyncio
+import base64
+import html
+import io
+import json
+import os
+import re
+from urllib.parse import urlparse
+
+import httpx
+import trafilatura
+import yt_dlp
+from pypdf import PdfReader
+
+DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
+
+
+def extract_urls(text: str) -> list[str]:
+    if not text:
+        return []
+    return re.findall(r"https?://[^\s<>()\"']+", text)
+
+
+def detect_source_type(url: str | None, has_doc: bool, has_video: bool) -> str:
+    if has_doc:
+        return "document"
+    if has_video:
+        return "video"
+    if url:
+        host = urlparse(url).netloc.lower()
+        if "instagram.com" in host or "instagr.am" in host:
+            return "instagram"
+        if any(d in host for d in ("youtube.com", "youtu.be", "tiktok.com", "vimeo.com")):
+            return "video"
+        return "article"
+    return "autre"
+
+
+def _extract_ytdlp_sync(url: str) -> dict:
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": False,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        return {
+            "title": info.get("title") or "",
+            "description": info.get("description") or "",
+            "thumbnail": info.get("thumbnail"),
+        }
+
+
+async def fetch_instagram_data(url: str) -> tuple[str, bytes | None, str]:
+    """Cascade d'extraction Instagram : yt-dlp -> thumbnail -> repli."""
+    try:
+        info = await asyncio.to_thread(_extract_ytdlp_sync, url)
+        caption = f"{info.get('title', '')}\n{info.get('description', '')}".strip()
+        thumb_bytes = None
+        if info.get("thumbnail"):
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                r = await client.get(info["thumbnail"])
+                if r.status_code == 200:
+                    thumb_bytes = r.content
+        if caption or thumb_bytes:
+            return caption, thumb_bytes, "ok"
+    except Exception:
+        pass
+    return "", None, "lien_seul"
+
+
+async def fetch_article_text(url: str) -> tuple[str, str]:
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; VeilleBot/1.0)"},
+            )
+            resp.raise_for_status()
+            extracted = await asyncio.to_thread(trafilatura.extract, resp.text)
+            if extracted and len(extracted.strip()) > 100:
+                return extracted.strip(), "ok"
+    except Exception:
+        pass
+    return "", "lien_seul"
+
+
+async def summarize_with_gemini(
+    source_type: str,
+    url: str | None,
+    content: str,
+    image_bytes: bytes | None = None,
+    mime_type: str = "image/jpeg",
+) -> dict:
+    prompt = f"""Tu es un assistant de veille documentaire.
+Analyse la ressource partagée (type : {source_type}) et retourne UNIQUEMENT un objet JSON valide avec exactement deux clés :
+- "titre" : un titre court, clair et informatif (maximum 8 mots)
+- "resume" : une synthèse factuelle en 2 lignes maximum (35 à 45 mots). Ignore les hashtags, formules promotionnelles ou appels à l'abonnement.
+
+URL : {url or "aucune"}
+Contenu / contexte disponible :
+{content[:15000] if content else "Aucun texte extrait, base-toi uniquement sur l'URL et l'éventuelle image."}
+"""
+    parts: list[dict] = [{"text": prompt}]
+    if image_bytes:
+        parts.append({
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": base64.b64encode(image_bytes).decode("utf-8"),
+            }
+        })
+
+    endpoint = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        resp = await client.post(endpoint, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        raw = data["candidates"][0]["content"]["parts"][0]["text"]
+        return json.loads(raw)
+
+
+async def url_exists(url: str) -> bool:
+    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/veille_items",
+            headers=headers,
+            params={"url": f"eq.{url}", "select": "id"},
+        )
+        resp.raise_for_status()
+        return len(resp.json()) > 0
+
+
+async def save_item(row: dict) -> None:
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"{SUPABASE_URL}/rest/v1/veille_items",
+            headers=headers,
+            json=row,
+        )
+        resp.raise_for_status()
+
+
+async def download_tg_file(bot_token: str, file_id: str) -> bytes:
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        info_resp = await client.get(
+            f"https://api.telegram.org/bot{bot_token}/getFile",
+            params={"file_id": file_id},
+        )
+        info_resp.raise_for_status()
+        file_path = info_resp.json()["result"]["file_path"]
+        file_resp = await client.get(
+            f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
+        )
+        file_resp.raise_for_status()
+        return file_resp.content
+
+
+async def send_tg_reply(
+    bot_token: str, chat_id: int | str, text: str, reply_to_message_id: int | None = None
+) -> None:
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = reply_to_message_id
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json=payload,
+        )
+        resp.raise_for_status()
+
+
+async def process_veille_message(message: dict, bot_token: str | None = None) -> None:
+    token = bot_token or DEFAULT_BOT_TOKEN
+    chat_id = message.get("chat", {}).get("id")
+    message_id = message.get("message_id")
+    if not chat_id:
+        return
+
+    raw_text = message.get("text") or message.get("caption") or ""
+    urls = extract_urls(raw_text)
+    url = urls[0] if urls else None
+    doc = message.get("document")
+    video = message.get("video")
+    photos = message.get("photo") or []
+
+    has_doc = doc is not None
+    has_video = video is not None
+    has_photo = len(photos) > 0
+
+    if not url and not has_doc and not has_video and not has_photo:
+        return
+
+    if url and await url_exists(url):
+        await send_tg_reply(token, chat_id, "Déjà enregistré dans la veille.", message_id)
+        return
+
+    source_type = detect_source_type(url, has_doc, has_video)
+    extracted_text = raw_text
+    image_bytes = None
+    statut = "ok"
+
+    if has_photo and token:
+        image_bytes = await download_tg_file(token, photos[-1]["file_id"])
+
+    if has_doc and token:
+        fname = (doc.get("file_name") or "").lower()
+        file_bytes = await download_tg_file(token, doc["file_id"])
+        if fname.endswith(".pdf"):
+            reader = PdfReader(io.BytesIO(file_bytes))
+            pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages[:15])
+            extracted_text = f"{raw_text}\n\n{pdf_text}".strip()
+        elif fname.endswith((".txt", ".md", ".csv")):
+            extracted_text = f"{raw_text}\n\n{file_bytes.decode('utf-8', errors='ignore')}".strip()
+
+    if url:
+        if source_type == "instagram":
+            insta_caption, insta_thumb, statut = await fetch_instagram_data(url)
+            if insta_caption:
+                extracted_text = f"{raw_text}\n\nLégende Instagram :\n{insta_caption}".strip()
+            elif raw_text.strip() != url:
+                statut = "partiel"
+            if not image_bytes and insta_thumb:
+                image_bytes = insta_thumb
+        elif source_type == "article":
+            article_text, statut = await fetch_article_text(url)
+            if article_text:
+                extracted_text = f"{raw_text}\n\nContenu article :\n{article_text}".strip()
+
+    summary = await summarize_with_gemini(source_type, url, extracted_text, image_bytes)
+    titre = summary.get("titre", "Sans titre")
+    resume = summary.get("resume", "")
+
+    from_user = message.get("from") or {}
+    auteur = from_user.get("username") or from_user.get("first_name")
+
+    await save_item({
+        "url": url,
+        "source_type": source_type,
+        "statut_extraction": statut,
+        "titre": titre,
+        "resume": resume,
+        "auteur_tg": auteur,
+        "message_brut": raw_text[:2000],
+    })
+
+    badge = " <i>(statut partiel : lien seul)</i>" if statut == "lien_seul" else ""
+    reply_html = f"<b>{html.escape(titre)}</b>{badge}\n{html.escape(resume)}"
+    if token:
+        await send_tg_reply(token, chat_id, reply_html, message_id)

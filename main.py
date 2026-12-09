@@ -6,6 +6,7 @@ import uuid
 import hmac
 from fastapi import Header, HTTPException, Request
 from cachetools import TTLCache
+from services.veillemegafiche import process_veille_message
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -37,6 +38,7 @@ from services.whatsapp_service import (
     mark_message_as_read,
     send_text_message,
 )
+from services.web_megafiche import app as veille_web_app
 
 VEILLEMEGAFICHE_BOT_TOKEN = os.environ["VEILLEMEGAFICHE_BOT_TOKEN"]
 VEILLEMEGAFICHE_WEBHOOK_SECRET = os.environ["VEILLEMEGAFICHE_WEBHOOK_SECRET"]
@@ -67,7 +69,7 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
-
+app.mount("/veille", veille_web_app)
 @app.post("/webhook/veille")
 async def webhook_veille(
     request: Request,
