@@ -70,28 +70,46 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.mount("/veille", veille_web_app)
-@app.post("/webhook/veille")
 async def webhook_veille(
     request: Request,
     background_tasks: BackgroundTasks,
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ):
-    if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
-        x_telegram_bot_api_secret_token, VEILLEMEGAFICHE_WEBHOOK_SECRET
-    ):
-        raise HTTPException(status_code=403, detail="Invalid secret token")
+    try:
+        if not VEILLEMEGAFICHE_WEBHOOK_SECRET:
+            print("❌ VEILLEMEGAFICHE_WEBHOOK_SECRET manquante", flush=True)
+            raise HTTPException(status_code=500, detail="Server misconfigured")
 
-    payload = await request.json()
-    message = payload.get("message") or payload.get("channel_post")
-    if not message:
+        if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+            x_telegram_bot_api_secret_token, VEILLEMEGAFICHE_WEBHOOK_SECRET
+        ):
+            raise HTTPException(status_code=403, detail="Invalid secret token")
+
+        payload = await request.json()
+
+        update_id = payload.get("update_id")
+        if update_id is not None:
+            cache_key = f"veille:{update_id}"
+            if cache_key in PROCESSED_MESSAGES:
+                return {"ok": True}
+            PROCESSED_MESSAGES[cache_key] = True
+
+        message = payload.get("message") or payload.get("channel_post")
+        if not message:
+            return {"ok": True}
+
+        background_tasks.add_task(
+            process_veille_message,
+            message,
+            bot_token=VEILLEMEGAFICHE_BOT_TOKEN,
+        )
         return {"ok": True}
-
-    background_tasks.add_task(
-        process_veille_message,
-        message,
-        bot_token=VEILLEMEGAFICHE_BOT_TOKEN,
-    )
-    return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception:
+        print("❌ Erreur 500 dans /webhook/veille :", flush=True)
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Internal error")
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
