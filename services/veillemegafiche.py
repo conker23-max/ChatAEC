@@ -28,14 +28,26 @@ INSTAGRAM_COOKIES_TXT = os.getenv("INSTAGRAM_COOKIES_TXT", "")
 
 
 def _get_cookiefile_path() -> str | None:
-    if not INSTAGRAM_COOKIES_TXT.strip():
+    raw = INSTAGRAM_COOKIES_TXT or ""
+    if not raw.strip():
+        print("🍪 INSTAGRAM_COOKIES_TXT vide ou absente", flush=True)
         return None
+
+    lines = raw.splitlines()
+    ig_lines = [ln for ln in lines if "instagram.com" in ln and not ln.lstrip().startswith("#")]
+    has_header = any("Netscape HTTP Cookie File" in ln or "HTTP Cookie File" in ln for ln in lines[:5])
+
     path = os.path.join(tempfile.gettempdir(), "veille_ig_cookies.txt")
     with open(path, "w", encoding="utf-8") as f:
-        f.write(INSTAGRAM_COOKIES_TXT)
+        f.write(raw)
     os.chmod(path, 0o600)
-    return path
 
+    size_bytes = os.path.getsize(path)
+    print(
+        f"🍪 Cookies écrits dans {path} | taille={size_bytes}o | lignes={len(lines)} | header_netscape={has_header} | lignes_ig={len(ig_lines)}",
+        flush=True,
+    )
+    return path
 
 def extract_urls(text: str) -> list[str]:
     if not text:
@@ -79,19 +91,26 @@ def _extract_ytdlp_sync(url: str) -> dict:
 
 async def fetch_instagram_data(url: str) -> tuple[str, bytes | None, str]:
     """Cascade d'extraction Instagram : yt-dlp -> thumbnail -> repli."""
+    cookiefile = _get_cookiefile_path()
     try:
         info = await asyncio.to_thread(_extract_ytdlp_sync, url)
         caption = f"{info.get('title', '')}\n{info.get('description', '')}".strip()
         thumb_bytes = None
         if info.get("thumbnail"):
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                r = await client.get(info["thumbnail"])
+            async with httpx.AsyncClient(timeout=15.0) as http_client:
+                r = await http_client.get(info["thumbnail"])
                 if r.status_code == 200:
                     thumb_bytes = r.content
         if caption or thumb_bytes:
             return caption, thumb_bytes, "ok"
     except Exception:
         pass
+    finally:
+        if cookiefile and os.path.exists(cookiefile):
+            try:
+                os.remove(cookiefile)
+            except OSError:
+                pass
     return "", None, "lien_seul"
 
 async def fetch_article_text(url: str) -> tuple[str, str]:
