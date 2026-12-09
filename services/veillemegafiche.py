@@ -15,7 +15,15 @@ from google import genai
 from google.genai import types
 import tempfile
 import uuid
+from playwright.async_api import async_playwright
 
+JS_BLOCK_MARKERS = (
+    "javascript is disabled",
+    "enable javascript",
+    "désactivation de javascript",
+    "activer javascript",
+    "please enable js",
+)
 
 
 DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
@@ -51,6 +59,42 @@ async def upload_veille_image(image_bytes: bytes, mime_type: str = "image/jpeg")
             return None
 
     return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_IMAGE_BUCKET}/{object_path}"
+def _looks_like_js_block(text: str | None) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return any(m in low for m in JS_BLOCK_MARKERS)
+
+
+async def fetch_rendered_html(url: str) -> str:
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+            await page.goto(url, wait_until="networkidle", timeout=25000)
+            await page.wait_for_timeout(1500)
+            return await page.content()
+        finally:
+            await browser.close()
+
+
+async def _extract_og_image(http_client: httpx.AsyncClient, html_text: str) -> bytes | None:
+    og_img = re.search(
+        r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        html_text,
+        re.IGNORECASE,
+    )
+    if not og_img:
+        return None
+    img_url = html.unescape(og_img.group(1)).strip()
+    if not img_url.startswith(("http://", "https://")):
+        return None
+    img_resp = await http_client.get(img_url, timeout=15.0)
+    if img_resp.status_code == 200 and img_resp.content:
+        return img_resp.content
+    return None
 
 def _get_cookiefile_path() -> str | None:
     raw = INSTAGRAM_COOKIES_TXT or ""
@@ -149,24 +193,27 @@ async def fetch_article_text(url: str) -> tuple[str, bytes | None, str]:
             html_text = resp.text
 
             extracted = await asyncio.to_thread(trafilatura.extract, html_text)
-            image_bytes = None
+            if _looks_like_js_block(extracted):
+                extracted = None
 
-            og_img = re.search(
-                r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-                html_text,
-                re.IGNORECASE,
-            )
-            if og_img:
-                img_url = html.unescape(og_img.group(1)).strip()
-                if img_url.startswith(("http://", "https://")):
-                    img_resp = await http_client.get(img_url, timeout=15.0)
-                    if img_resp.status_code == 200 and img_resp.content:
-                        image_bytes = img_resp.content
+            image_bytes = await _extract_og_image(http_client, html_text)
 
-            if extracted and len(extracted.strip()) > 100:
-                return extracted.strip(), image_bytes, "ok"
-            if image_bytes:
-                return "", image_bytes, "partiel"
+            if not extracted or len(extracted.strip()) <= 100:
+                rendered_html = await fetch_rendered_html(url)
+                rendered_extracted = await asyncio.to_thread(trafilatura.extract, rendered_html)
+                if _looks_like_js_block(rendered_extracted):
+                    rendered_extracted = None
+
+                if not image_bytes:
+                    image_bytes = await _extract_og_image(http_client, rendered_html)
+
+                if rendered_extracted and len(rendered_extracted.strip()) > 100:
+                    return rendered_extracted.strip(), image_bytes, "ok"
+                if image_bytes:
+                    return "", image_bytes, "partiel"
+                return "", None, "lien_seul"
+
+            return extracted.strip(), image_bytes, "ok"
     except Exception:
         pass
     return "", None, "lien_seul"
