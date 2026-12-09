@@ -13,6 +13,8 @@ import yt_dlp
 from pypdf import PdfReader
 from google import genai
 from google.genai import types
+import tempfile
+
 
 DEFAULT_BOT_TOKEN = os.getenv("VEILLEMEGAFICHE_BOT_TOKEN", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -22,11 +24,23 @@ SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 MODEL_NAME = "gemini-3.5-flash-lite"
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+INSTAGRAM_COOKIES_TXT = os.getenv("INSTAGRAM_COOKIES_TXT", "")
+
+
+def _get_cookiefile_path() -> str | None:
+    if not INSTAGRAM_COOKIES_TXT.strip():
+        return None
+    path = os.path.join(tempfile.gettempdir(), "veille_ig_cookies.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(INSTAGRAM_COOKIES_TXT)
+    os.chmod(path, 0o600)
+    return path
+
+
 def extract_urls(text: str) -> list[str]:
     if not text:
         return []
     return re.findall(r"https?://[^\s<>()\"']+", text)
-
 
 def detect_source_type(url: str | None, has_doc: bool, has_video: bool, has_text: bool) -> str:
     if has_doc:
@@ -44,7 +58,6 @@ def detect_source_type(url: str | None, has_doc: bool, has_video: bool, has_text
         return "texte"
     return "autre"
 
-
 def _extract_ytdlp_sync(url: str) -> dict:
     ydl_opts = {
         "quiet": True,
@@ -52,6 +65,9 @@ def _extract_ytdlp_sync(url: str) -> dict:
         "skip_download": True,
         "extract_flat": False,
     }
+    cookiefile = _get_cookiefile_path()
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         return {
@@ -78,11 +94,10 @@ async def fetch_instagram_data(url: str) -> tuple[str, bytes | None, str]:
         pass
     return "", None, "lien_seul"
 
-
 async def fetch_article_text(url: str) -> tuple[str, str]:
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as http_client:
+            resp = await http_client.get(
                 url,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; VeilleBot/1.0)"},
             )
